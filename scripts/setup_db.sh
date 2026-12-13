@@ -5,7 +5,7 @@
 # Что делает:
 #   1. на Debian/Ubuntu доставляет postgresql и расширение pgvector;
 #   2. создаёт роль и базу (по умолчанию tgassistant) с новым паролем;
-#   3. включает в базе расширение vector;
+#   3. включает в базе расширения vector и pg_trgm;
 #   4. ВПИСЫВАЕТ получившийся DATABASE_DSN прямо в .env — чтобы конфиг руками
 #      не трогать. Схему (таблицы) накатит уже сам бот при первом старте.
 #
@@ -42,6 +42,14 @@ else
 fi
 
 command -v pg_lsclusters >/dev/null && pg_lsclusters || true
+# Кластер стоит, но не запущен (контейнер, LXC, машина без systemd) — поднимаем
+# его сами, иначе дальше psql не к чему подключиться.
+if command -v pg_lsclusters >/dev/null; then
+  pg_lsclusters --no-header 2>/dev/null | awk '$4 == "down" {print $1, $2}' | while read -r ver name; do
+    echo "  кластер $ver/$name не запущен — запускаю"
+    pg_ctlcluster "$ver" "$name" start || warn "не смог запустить кластер $ver/$name"
+  done
+fi
 
 # --- 2. порт локального кластера -------------------------------------------- #
 # Читаем реальный порт у самого сервера, а не угадываем: на чистой машине это
@@ -78,6 +86,13 @@ if psql_su "CREATE EXTENSION IF NOT EXISTS vector" "$DB_NAME" >/dev/null 2>&1; t
   echo "  расширение vector включено"
 else
   warn "не удалось включить расширение vector — проверь, что pgvector установлен"
+fi
+# pg_trgm — для нечёткого поиска по памяти (индексы gin_trgm_ops в миграциях).
+# Расширение из contrib; включать может только суперпользователь, поэтому тут.
+if psql_su "CREATE EXTENSION IF NOT EXISTS pg_trgm" "$DB_NAME" >/dev/null 2>&1; then
+  echo "  расширение pg_trgm включено"
+else
+  warn "не удалось включить расширение pg_trgm — без него не накатятся миграции памяти"
 fi
 
 # --- 4. DSN в .env ---------------------------------------------------------- #

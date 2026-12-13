@@ -99,6 +99,10 @@ def turn_interrupted() -> None:
     _emit("ConversationService", "turn.interrupted")
 
 
+def turn_resumed(attempt: int) -> None:
+    _emit("ConversationService", "turn.resumed", attempt=attempt)
+
+
 def queue_cleared(dropped: int) -> None:
     _emit("ConversationService", "queue.cleared", dropped=dropped)
 
@@ -157,23 +161,6 @@ def rollback_started(target: str, subject: str) -> None:
 
 def stable_marked(sha: str) -> None:
     _emit("SelfUpdateService", "version.stable", commit=sha[:7])
-
-
-# ---- goals -------------------------------------------------------------------- #
-def goal_created(goal_id: int, text: str, budget: float) -> None:
-    _emit("GoalService", "goal.created", id=goal_id, budget_usd=budget, text=text)
-
-
-def goal_woke(goal_id: int, turn_today: int, budget_left: float) -> None:
-    _emit("GoalService", "goal.woke", id=goal_id, turn=turn_today, budget_left=budget_left)
-
-
-def goal_step(goal_id: int, step: int, cost: float, status: str) -> None:
-    _emit("GoalService", "goal.step", id=goal_id, step=step, cost_usd=cost, status=status)
-
-
-def goal_status(goal_id: int, status: str) -> None:
-    _emit("GoalService", "goal.status", id=goal_id, status=status)
 
 
 # ---- proactivity ------------------------------------------------------------- #

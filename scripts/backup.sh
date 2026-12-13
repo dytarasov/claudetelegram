@@ -18,7 +18,12 @@ DSN="$(grep -m1 '^DATABASE_DSN=' "$ROOT/.env" | cut -d= -f2-)"
 
 # Дамп пишем во временный файл: прерванный на середине .sql.gz выглядел бы как
 # годный бэкап ровно до того дня, когда он понадобится.
-pg_dump --no-owner --no-privileges "$DSN" | gzip -9 > "$TARGET.part"
+# Нет pg_dump на хосте — база в docker-контейнере tgassistant-db (сервер без sudo).
+if command -v pg_dump >/dev/null; then
+  pg_dump --no-owner --no-privileges "$DSN" | gzip -9 > "$TARGET.part"
+else
+  docker exec tgassistant-db pg_dump --no-owner --no-privileges -U tgassistant tgassistant | gzip -9 > "$TARGET.part"
+fi
 mv "$TARGET.part" "$TARGET"
 
 find "$DIR" -name 'tgassistant-*.sql.gz' -mtime +$KEEP_DAYS -delete

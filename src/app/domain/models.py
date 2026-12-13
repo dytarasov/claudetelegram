@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from .enums import (DeployPhase, GoalStatus, ReminderKind, ReminderStatus,
+from .enums import (DeployPhase, ReminderKind, ReminderStatus,
                     TriggerKind, TurnSource, TurnStatus)
 
 
@@ -45,56 +45,6 @@ class Deployment:
     @property
     def succeeded(self) -> bool:
         return self.phase is DeployPhase.OK
-
-
-@dataclass(slots=True)
-class Goal:
-    """Цель, к которой бот идёт сам.
-
-    Три поля здесь важнее остальных. done_when — признак завершения: без него
-    агент считает прогрессом любое шевеление и не останавливается никогда.
-    budget_usd и max_turns_day — потолки: автономность без них означает, что
-    счётчик крутится, пока человек спит.
-    """
-
-    chat_id: int
-    text: str
-    done_when: str
-    status: GoalStatus = GoalStatus.ACTIVE
-    cadence_min: int = 60
-    budget_usd: float = 3.0
-    spent_usd: float = 0.0
-    max_turns_day: int = 8
-    turns_today: int = 0
-    turns_day: object = None
-    next_run_at: datetime | None = None
-    last_run_at: datetime | None = None
-    steps_done: int = 0
-    last_note: str | None = None
-    created_at: datetime | None = None
-    finished_at: datetime | None = None
-    id: int | None = None
-
-    @property
-    def budget_left(self) -> float:
-        return max(0.0, self.budget_usd - self.spent_usd)
-
-    @property
-    def exhausted(self) -> bool:
-        """Деньги кончились — цель останавливается сама, без напоминаний."""
-        return self.spent_usd >= self.budget_usd
-
-
-@dataclass(slots=True)
-class GoalStep:
-    """Один заход к цели: что сделано и во что обошлось."""
-
-    goal_id: int
-    summary: str
-    cost_usd: float = 0.0
-    turn_id: int | None = None
-    created_at: datetime | None = None
-    id: int | None = None
 
 
 @dataclass(slots=True)
@@ -304,4 +254,94 @@ class Chunk:
     role: str                 # user | assistant
     text: str
     created_at: datetime
+    id: int | None = None
+
+
+@dataclass(slots=True)
+class UserbotAction:
+    """Действие от имени аккаунта, которое ждёт или дождалось решения человека.
+
+    Живёт в базе, а не в памяти: подтверждение может прийти через час, после
+    перезапуска бота, и кнопка под старым сообщением обязана сработать.
+    """
+
+    kind: str                       # send | join
+    target: str                     # как назван чат: @ник, ссылка, id
+    target_title: str | None = None
+    body: str | None = None
+    reply_to: int | None = None
+    reason: str | None = None
+    status: str = "pending"         # pending | running | done | cancelled | failed
+    result: str | None = None
+    confirm_chat: int | None = None
+    confirm_message: int | None = None
+    created_at: datetime | None = None
+    decided_at: datetime | None = None
+    id: int | None = None
+
+    @property
+    def pending(self) -> bool:
+        return self.status == "pending"
+
+
+@dataclass(slots=True)
+class DiaryEntry:
+    """Одна отметка дневника эмоций: оценка состояния и, по желанию, причина.
+
+    Заводится в момент пинга со score = None — незаполненная запись сама по себе
+    значима (на этот пинг человек не ответил). score и note проставляются, когда
+    он нажмёт цифру и, если захочет, допишет причину.
+    """
+
+    chat_id: int
+    score: int | None = None            # 0..10; None — пинг без ответа
+    note: str | None = None             # причина словами: текст или расшифровка голоса
+    # id сообщения-пинга в Telegram: причину ловим как reply именно на него.
+    prompt_message_id: int | None = None
+    # Ключ мини-урока EQ, приложенного к этому пингу (None — обычный пинг без урока).
+    coach_topic: str | None = None
+    asked_at: datetime | None = None
+    answered_at: datetime | None = None
+    created_at: datetime | None = None
+    id: int | None = None
+
+    @property
+    def answered(self) -> bool:
+        return self.score is not None
+
+
+@dataclass(slots=True)
+class SassyNote:
+    """Что Сасси запомнил о человеке. private — только для того, кто рассказал."""
+
+    about_name: str
+    fact: str
+    source_id: int
+    about_id: int | None = None
+    private: bool = False
+    created_at: datetime | None = None
+    id: int | None = None
+
+
+@dataclass(slots=True)
+class SassyDirective:
+    """Указание хозяина: как Сасси вести себя с кем-то или со всеми."""
+
+    body: str
+    about: str | None = None
+    active: bool = True
+    created_at: datetime | None = None
+    id: int | None = None
+
+
+@dataclass(slots=True)
+class SassyQuestion:
+    """Вопрос Сасси хозяину из чужого разговора."""
+
+    peer_id: int
+    peer_name: str
+    question: str
+    status: str = "open"
+    answer: str | None = None
+    created_at: datetime | None = None
     id: int | None = None

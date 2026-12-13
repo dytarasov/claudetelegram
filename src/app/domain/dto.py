@@ -88,6 +88,7 @@ class TurnRequest(BaseModel):
     note: str | None = None  # что показать перед ходом (например, расшифровку голосового)
     source: TurnSource = TurnSource.TEXT
     goal_id: int | None = None  # ход сделан ради этой цели
+    resumes: int = 0  # сколько раз этот ход уже продолжали после рестарта
 
 
 class TurnOutcome(BaseModel):

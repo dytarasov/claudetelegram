@@ -16,7 +16,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import (BufferedInputFile, FSInputFile, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputRichMessage, Message)
 
+from . import ui
 from .formatting import TG_HARD_LIMIT, esc
+from .widgets import SendWidget
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +47,26 @@ class MessageSender:
             plain = re.sub(r"<[^>]+>", "", html)[:TG_HARD_LIMIT]
             with contextlib.suppress(TelegramBadRequest):
                 return await self._bot.send_message(chat_id, plain, parse_mode=None, **kw)
+        return None
+
+    async def send_rich(self, chat_id: int, markdown: str) -> Message | None:
+        """Rich-сообщение из markdown (sendRichMessage): таблицы, заголовки,
+        код, формулы и <details> рисует сам Telegram.
+
+        None — метод не прошёл (кривая разметка, старый клиент сервера): тогда
+        вызывающий отправляет тот же ответ прежним HTML-путём. Молча терять
+        ответ нельзя, поэтому здесь ничего не глотается без сигнала наверх.
+        """
+        try:
+            return await self._bot.send_rich_message(
+                chat_id, InputRichMessage(markdown=markdown))
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+            return await self.send_rich(chat_id, markdown)
+        except TelegramBadRequest as exc:
+            log.warning("rich-ответ не прошёл (%s), уйдёт HTML-ом", exc)
+        except Exception as exc:  # noqa: BLE001 — метода может не быть на сервере
+            log.warning("sendRichMessage недоступен (%s), уйдёт HTML-ом", exc)
         return None
 
     async def edit(self, chat_id: int, message_id: int, html: str,
@@ -129,6 +151,38 @@ class MessageSender:
             log.debug("sendRichMessageDraft недоступен: %s", exc)
             return False
 
+    async def draft_answer(self, chat_id: int, draft_id: int, markdown: str) -> bool:
+        """Растущий текст ответа rich-драфтом с кнопкой «Стоп» (can_stop).
+
+        Нажатие кнопки приходит апдейтом stopped_message_generation — его ловит
+        роутер и прерывает ход. Тот же draft_id Telegram анимирует; финал
+        обязан уйти обычным сообщением, драфт тогда исчезает сам.
+
+        Недописанный markdown может не разобраться — тогда шлём тот же текст
+        простым драфтом без разметки. False — драфты не работают вовсе, и вьюха
+        до конца хода перестаёт их слать (финал от этого не страдает).
+        """
+        try:
+            await self._bot.send_rich_message_draft(
+                chat_id=chat_id, draft_id=draft_id,
+                rich_message=InputRichMessage(markdown=markdown), can_stop=True)
+            return True
+        except TelegramRetryAfter as exc:
+            log.debug("answer draft rate-limited: retry_after=%s", exc.retry_after)
+            return True
+        except TelegramBadRequest as exc:
+            try:
+                await self._bot.send_message_draft(
+                    chat_id=chat_id, draft_id=draft_id, text=markdown[:TG_HARD_LIMIT],
+                    parse_mode=None, can_stop=True)
+                return True
+            except TelegramBadRequest:
+                log.debug("драфт ответа отклонён: %s", exc)
+                return False
+        except Exception as exc:  # noqa: BLE001 — метода может не быть на сервере
+            log.debug("драфт ответа недоступен: %s", exc)
+            return False
+
     async def send_error(self, chat_id: int, title: str, detail: str) -> None:
         """Сообщение о сбое: заголовок жирным, подробности моноширинно.
 
@@ -136,6 +190,27 @@ class MessageSender:
         что текст поедет в HTML-разметке.
         """
         await self.send(chat_id, f"{title}\n<code>{esc(detail)}</code>")
+
+    async def send_photo(self, chat_id: int, path, caption: str | None = None) -> Message | None:
+        try:
+            return await self._bot.send_photo(chat_id, FSInputFile(path), caption=caption,
+                                              disable_notification=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("фото не ушло (%s)", exc)
+            return None
+
+    async def send_widget(self, chat_id: int, html: str) -> Message | None:
+        """HTML-виджет (sendWidget). None — не прошёл: вызывающий шлёт запасной
+        текст. Клиента без виджетов или отказ метода здесь не чинить."""
+        try:
+            return await self._bot(SendWidget(chat_id=chat_id, html=html,
+                                              disable_notification=True))
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+            return await self.send_widget(chat_id, html)
+        except Exception as exc:  # noqa: BLE001 — метода может не быть, лимиты, личка
+            log.warning("виджет не прошёл (%s), уйдёт текстом", exc)
+        return None
 
     async def typing(self, chat_id: int) -> None:
         with contextlib.suppress(Exception):
@@ -159,12 +234,10 @@ class MessageSender:
         """
         def make(action) -> InlineKeyboardButton:
             label, data, *rest = action
-            return InlineKeyboardButton(text=label, callback_data=data,
-                                        style=rest[0] if rest else "default")
+            return ui.button(label, data, rest[0] if rest else ui.DEFAULT)
 
         rows = [[make(a) for a in actions[i:i + 2]] for i in range(0, len(actions), 2)]
-        return await self.send(chat_id, html,
-                               reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return await self.send(chat_id, html, reply_markup=ui.keyboard(*rows))
 
     async def send_text_file(self, chat_id: int, text: str, filename: str) -> None:
         await self._bot.send_document(

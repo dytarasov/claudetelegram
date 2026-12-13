@@ -43,16 +43,6 @@ class TriggerKind(StrEnum):
     GUARD = "guard"          # сторож откатил по таймауту
 
 
-class GoalStatus(StrEnum):
-    """Состояние цели. Разделены «пауза» и «стоп»: первую человек снимет, вторая — конец."""
-
-    ACTIVE = "active"
-    PAUSED = "paused"
-    DONE = "done"
-    FAILED = "failed"     # исчерпан бюджет или бот признал, что застрял
-    STOPPED = "stopped"   # снята человеком
-
-
 class TurnSource(StrEnum):
     """Откуда пришла реплика. Влияет на то, как она подаётся модели.
 

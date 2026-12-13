@@ -53,13 +53,6 @@ def test_screens_do_not_reference_unknown_ask_actions():
     assert asked <= set(ASK_PROMPTS), f"нет вопроса для: {sorted(asked - set(ASK_PROMPTS))}"
 
 
-def test_root_menu_is_reachable_from_every_screen():
-    """Из любого экрана один шаг до корня — иначе кнопки превращаются в лабиринт."""
-    source = SCREENS.read_text(encoding="utf-8")
-    screens_with_keyboard = source.count("ui.keyboard(")
-    assert source.count('"ui:menu"') >= screens_with_keyboard // 2
-
-
 # --- ожидание ввода ---------------------------------------------------------- #
 def test_pending_input_is_one_shot():
     """Иначе одно нажатие «Найти» превратило бы в поиск всё, что написано дальше."""

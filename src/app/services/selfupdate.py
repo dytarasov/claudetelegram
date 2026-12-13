@@ -67,6 +67,14 @@ class SelfUpdateService:
         self._systemd = systemd
         self._repo = deployments
 
+    def _chat_or_owner(self, chat_id: int | None) -> int | None:
+        """Куда докладывать о выкатке. Без чата «Поднялся на новой версии» не
+        уходил вовсе, а из сессии --chat забывался через раз — тогда берём
+        единственного хозяина (личка с ним = его user id)."""
+        if chat_id is None and len(self._s.allowed_user_ids) == 1:
+            return next(iter(self._s.allowed_user_ids))
+        return chat_id
+
     # ------------------------------------------------------------------ #
     #  проверки
     # ------------------------------------------------------------------ #
@@ -128,6 +136,7 @@ class SelfUpdateService:
     #  выкатка
     # ------------------------------------------------------------------ #
     async def deploy(self, cmd: DeployCommand) -> DeployResult:
+        cmd = cmd.model_copy(update={"chat_id": self._chat_or_owner(cmd.chat_id)})
         in_flight = await self._safe_in_flight()
         if in_flight is not None:
             events.deploy_blocked(f"уже едет выкатка #{in_flight.id} ({in_flight.phase})")
@@ -144,10 +153,17 @@ class SelfUpdateService:
 
         prev = self._git.head()
         changes = [path for status, path in self._git.dirty()]
-        if not changes:
-            return DeployResult(ok=False, message="нечего выкатывать: рабочее дерево чистое")
-
-        new = self._git.commit(f"selfupdate: {cmd.note}", TRACKED_PATHS)
+        if changes:
+            new = self._git.commit(f"selfupdate: {cmd.note}", TRACKED_PATHS)
+        else:
+            # Дерево чистое, но коммиты могли лечь руками поверх выкаченного —
+            # тогда выкатываем их, а не отказываем. Иначе код молча не доезжал
+            # до бота: так 12.12 застряли пять коммитов подряд.
+            base = await self._last_deployed()
+            if not base or base == prev:
+                return DeployResult(ok=False, message="нечего выкатывать: всё уже выкачено")
+            changes = self._git.changed_since(base)
+            prev, new = base, prev
         deployment = Deployment(
             note=cmd.note, prev_sha=prev, new_sha=new, phase=DeployPhase.PENDING,
             trigger=cmd.trigger, files=changes, chat_id=cmd.chat_id,
@@ -179,6 +195,7 @@ class SelfUpdateService:
         )
 
     async def rollback(self, cmd: RollbackCommand) -> DeployResult:
+        cmd = cmd.model_copy(update={"chat_id": self._chat_or_owner(cmd.chat_id)})
         target = self._git.resolve(cmd.target)
         current = self._git.head()
         if target == current:
@@ -308,6 +325,16 @@ class SelfUpdateService:
         except Exception:  # noqa: BLE001
             log.warning("история выкаток недоступна, продолжаю без неё", exc_info=True)
             return deployment
+
+    async def _last_deployed(self) -> str | None:
+        """sha последней удачной выкатки, а без неё — метка stable."""
+        try:
+            for d in await self._repo.recent(30):
+                if d.phase == DeployPhase.OK and d.new_sha:
+                    return d.new_sha
+        except Exception:  # noqa: BLE001
+            log.warning("selfupdate: история выкаток недоступна", exc_info=True)
+        return self._git.tag_sha(self._s.stable_tag)
 
     async def _safe_in_flight(self) -> Deployment | None:
         try:

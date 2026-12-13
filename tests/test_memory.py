@@ -54,8 +54,8 @@ class FakeChunks:
         self.rebuilt: list[tuple[str, int, int]] = []
         self.unchunked = {"turn": [], "note": []}
 
-    async def search_text(self, query, limit=20): return self.fts[:limit]
-    async def search_semantic(self, vector, model, limit=20): return self.semantic[:limit]
+    async def search_text(self, query, limit=20, source_kind=None): return self.fts[:limit]
+    async def search_semantic(self, vector, model, limit=20, source_kind=None): return self.semantic[:limit]
     async def pending_embeddings(self, model, limit=100): return self.pending[:limit]
 
     async def set_embedding(self, chunk_id, vector, model):

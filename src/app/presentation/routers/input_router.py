@@ -11,29 +11,33 @@
 Команды сюда не попадают намеренно: если человек, вместо ответа на вопрос,
 набрал /status, значит он передумал. Ожидание снимается, команда работает как
 обычно.
+
+Само действие живёт в actions.py и общее с командами: здесь только маршрут
+«какое ожидание → какое действие».
 """
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.types import Message
 from dishka.integrations.aiogram import FromDishka
 
-from ...domain.enums import ReminderKind
-from ...services.when import WhenParser
-from ...infrastructure.telegram import ui
-from ...infrastructure.telegram.formatting import esc
+from ...domain.ports import DiaryRepository
+from ...infrastructure.apple.caldav import AppleReminders
 from ...infrastructure.telegram.sender import MessageSender
 from ...services.conversation import ConversationService
-from ...services.goals import GoalService
+from ...services.emotion_advice import EmotionAdvisor
+from ...services.emotion_diary import save_feeling, save_note
 from ...services.journal import JournalService
 from ...services.pending import PendingInput
-from ...services.proactive import ProactiveService
+from ...infrastructure.userbot.login import LoginFlow
 from ...services.terms import TermsService
+from ...services.userbot import UserbotService
+from ...services.when import WhenParser
 from ...settings import Settings
+from . import actions, userbot_router
 
 log = logging.getLogger(__name__)
 
@@ -43,20 +47,37 @@ router = Router(name="input")
 @router.message(F.text)
 async def on_answer(message: Message, pending: FromDishka[PendingInput],
                     journal: FromDishka[JournalService],
-                    goals: FromDishka[GoalService],
-                    proactive: FromDishka[ProactiveService],
+                    apple: FromDishka[AppleReminders],
                     parser: FromDishka[WhenParser],
                     terms: FromDishka[TermsService],
                     conversation: FromDishka[ConversationService],
+                    login: FromDishka[LoginFlow],
+                    userbot: FromDishka[UserbotService],
+                    diary: FromDishka[DiaryRepository],
+                    advisor: FromDishka[EmotionAdvisor],
                     settings: FromDishka[Settings],
                     sender: FromDishka[MessageSender]) -> None:
     text = (message.text or "").strip()
     chat_id = message.chat.id
 
+    # Причина к оценке дневника — это ОТВЕТ (reply) на сам пинг. Проверяем раньше
+    # всего: обычная реплика ассистенту (не reply) сюда не попадёт, а ответ на
+    # пинг не уйдёт в сессию. Так лечится прежний перехват «следующей репликой».
+    if message.reply_to_message is not None:
+        entry = await diary.awaiting_note(chat_id, message.reply_to_message.message_id)
+        if entry is not None and entry.id is not None:
+            await save_note(diary, sender, chat_id, entry.id, text, advisor)
+            return
+        item = await advisor.pending(chat_id, message.reply_to_message.message_id)
+        if item is not None:
+            await save_feeling(diary, sender, advisor, chat_id,
+                               message.reply_to_message.message_id, item, text)
+            return
+
     if text.startswith("/"):
         # Передумал: снимаем ожидание и отдаём команду её обработчику.
         if pending.cancel(chat_id):
-            log.debug("ожидание снято командой %s", text.split()[0])
+            log.debug("input: pending cancelled by command %s", text.split()[0])
         raise SkipHandler
 
     action = pending.take(chat_id)
@@ -64,129 +85,21 @@ async def on_answer(message: Message, pending: FromDishka[PendingInput],
         raise SkipHandler
 
     if action == "recall":
-        await _recall(chat_id, text, journal, sender)
+        screen = await actions.recall(text, journal)
     elif action == "note":
-        await _note(chat_id, text, journal, sender)
+        screen = await actions.note(text, journal)
     elif action == "term":
-        await _term(chat_id, text, terms, sender)
-    elif action == "goal":
-        await _goal(chat_id, text, goals, sender)
+        screen = await actions.term(text, terms)
     elif action == "remind":
-        await _remind(chat_id, text, proactive, parser, settings, sender)
+        screen = await actions.remind(text, apple, parser, settings)
     elif action == "cd":
-        await _cd(chat_id, text, conversation, sender)
+        screen = await actions.cd(text, conversation)
+    elif action == userbot_router.PENDING_ACTION:
+        # Шаг входа в аккаунт Telegram. Сообщение с секретом там же и стирается.
+        screen = await userbot_router.handle_input(message, text, login, pending, userbot)
     else:
         # Ожидание пережило выкатку, в которой действие переименовали. Реплика
         # ценнее ожидания — отдаём её в сессию, а не теряем.
-        log.warning("неизвестное ожидание %r, отдаю реплику в сессию", action)
+        log.warning("input: unknown pending action %r, passing text to session", action)
         raise SkipHandler
-
-
-# --------------------------------------------------------------------------- #
-#  Обработчики отдельных ожиданий
-# --------------------------------------------------------------------------- #
-# Каждый получает то же, что и одноимённая команда, и отвечает тем же экраном —
-# иначе кнопочный путь и командный разошлись бы в первый же день.
-async def _recall(chat_id: int, text: str, journal: JournalService,
-                  sender: MessageSender) -> None:
-    entries = await journal.recall(text, 8)
-    if not entries:
-        await sender.send(chat_id, f"Ничего не нашёл по «{esc(text)}».",
-                          reply_markup=ui.keyboard([ui.button("Память", "ui:memory")]))
-        return
-    lines = [ui.title("Нашёл в истории"), f"<i>{esc(text)}</i>", ""]
-    for entry in entries:
-        lines.append(f"<i>{entry.when.astimezone():%d.%m %H:%M}</i>  "
-                     f"<b>{esc(entry.prompt[:110])}</b>")
-        lines.append(f"{esc(entry.passage or entry.answer_head)}\n")
-    await sender.send(chat_id, "\n".join(lines), reply_markup=ui.keyboard(
-        [ui.button("Искать ещё", "ask:recall", ui.PRIMARY),
-         ui.button("Память", "ui:memory")]))
-
-
-async def _note(chat_id: int, text: str, journal: JournalService,
-                sender: MessageSender) -> None:
-    note = await journal.add_note(text, source="user")
-    await sender.send(chat_id, f"{ui.title(f'Заметка #{note.id}')}\n\n{esc(note.text)}",
-                      reply_markup=ui.keyboard(
-                          [ui.button("Заметки", "ui:notes"),
-                           ui.button("Память", "ui:memory")]))
-
-
-async def _term(chat_id: int, text: str, terms: TermsService,
-                sender: MessageSender) -> None:
-    if "=" not in text:
-        await sender.send(chat_id,
-                          "Нужен знак равенства: <code>pgvector = пеговектор, пего вектор</code>",
-                          reply_markup=ui.keyboard([ui.button("Ещё раз", "ask:term")]))
-        return
-    canonical, _, raw = text.partition("=")
-    variants = [v.strip() for v in raw.split(",") if v.strip()]
-    if not canonical.strip() or not variants:
-        await sender.send(chat_id, "Нужно и слово, и хотя бы один вариант справа от «=».",
-                          reply_markup=ui.keyboard([ui.button("Ещё раз", "ask:term")]))
-        return
-    await terms.learn(canonical.strip(), variants, source="user")
-    await sender.send(chat_id, await _terms_text(terms), reply_markup=ui.keyboard(
-        [ui.button("Ещё слово", "ask:term", ui.PRIMARY),
-         ui.button("Словарь", "ui:terms")]))
-
-
-async def _terms_text(terms: TermsService) -> str:
-    mapping = await terms.mapping()
-    return f"{ui.title('Выучил')}\n\n{ui.field('всего в словаре', str(len(mapping)))}"
-
-
-async def _goal(chat_id: int, text: str, goals: GoalService,
-                sender: MessageSender) -> None:
-    body, _, criterion = text.partition("|")
-    if not body.strip() or not criterion.strip():
-        await sender.send(
-            chat_id,
-            "Нужны обе части через «|»: <i>что сделать | когда считать законченным</i>.\n"
-            "Без признака завершения цель не кончается никогда.",
-            reply_markup=ui.keyboard([ui.button("Ещё раз", "ask:goal")]))
-        return
-    goal = await goals.create(chat_id, body.strip(), criterion.strip())
-    await sender.send(chat_id, "\n".join([
-        ui.title(f"Цель #{goal.id} принята"), "",
-        ui.field("что", goal.text), ui.field("готово, когда", goal.done_when),
-    ]), reply_markup=ui.keyboard([ui.button("Цели", "ui:goals", ui.PRIMARY),
-                                  ui.button("Меню", "ui:menu")]))
-
-
-async def _remind(chat_id: int, text: str, proactive: ProactiveService,
-                  parser: WhenParser, settings: Settings,
-                  sender: MessageSender) -> None:
-    schedule = await parser.parse(text)
-    if schedule is None:
-        await sender.send(
-            chat_id, "Не понял, когда именно. Скажи точнее — «через час», «завтра в 10».",
-            reply_markup=ui.keyboard([ui.button("Ещё раз", "ask:remind")]))
-        return
-    kind = (ReminderKind.COMMITMENT
-            if schedule.repeat and schedule.repeat.startswith("times:")
-            else ReminderKind.REMINDER)
-    reminder = await proactive.schedule(chat_id=chat_id, text=schedule.text or text,
-                                        at=schedule.at, repeat=schedule.repeat, kind=kind)
-    when = schedule.at.astimezone(settings.tz).strftime("%d.%m в %H:%M")
-    await sender.send(chat_id, "\n".join([
-        ui.title(f"Напоминание #{reminder.id}"), "",
-        ui.field("что", reminder.text), ui.field("когда", when),
-    ]), reply_markup=ui.keyboard([ui.button("Что висит", "ui:todo", ui.PRIMARY),
-                                  ui.button("Меню", "ui:menu")]))
-
-
-async def _cd(chat_id: int, text: str, conversation: ConversationService,
-              sender: MessageSender) -> None:
-    target = Path(text).expanduser()
-    if not target.is_dir():
-        await sender.send(chat_id, f"Не директория: <code>{esc(str(target))}</code>",
-                          reply_markup=ui.keyboard([ui.button("Ещё раз", "ask:cd")]))
-        return
-    await conversation.change_cwd(target)
-    await sender.send(chat_id, f"{ui.title('Директория сменилась')}\n\n"
-                               f"<code>{esc(str(target))}</code>\n"
-                               f"<i>сессия перезапущена, контекст сохранён</i>",
-                      reply_markup=ui.keyboard([ui.button("Сессия", "ui:session", ui.PRIMARY),
-                                                ui.button("Меню", "ui:menu")]))
+    await actions.show(sender, chat_id, screen)

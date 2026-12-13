@@ -10,59 +10,80 @@
 """
 from __future__ import annotations
 
+import contextlib
+import logging
+import re
+from pathlib import Path
+
 from aiogram import F, Router
-from aiogram.types import CallbackQuery, ForceReply
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import CallbackQuery, ForceReply, MessageGenerationStopped
 from dishka.integrations.aiogram import FromDishka
 
 from ...domain.dto import RollbackCommand, TurnRequest
 from ...domain.enums import TriggerKind, TurnSource
-from ...domain.ports import SpeechToText
+from ...domain.ports import DiaryRepository, SpeechToText
 from ...infrastructure.telegram import ui
 from ...infrastructure.telegram.formatting import esc
 from ...infrastructure.telegram.sender import MessageSender
+from ...services import emotion_coach
 from ...services.conversation import ConversationService
-from ...services.goals import GoalService
 from ...services.journal import JournalService
 from ...services.memory import MemoryService
 from ...services.pending import PendingInput
 from ...services.health import HealthService
 from ...services.logs import LogService
-from ...services.proactive import ProactiveService
 from ...services.selfupdate import SelfUpdateService
 from ...services.terms import TermsService
 from ...settings import Settings
 from .. import screens
 
+log = logging.getLogger(__name__)
 router = Router(name="ui")
 
 
 async def _render(callback: CallbackQuery, screen: tuple[str, object],
                   notice: str = "") -> None:
-    """Заменить текст и клавиатуру текущего сообщения."""
+    """Заменить текст и клавиатуру текущего сообщения.
+
+    «Message is not modified» — норма (нажали «Обновить», а менять нечего), её
+    молчим. Любой другой отказ — чаще всего кривой HTML в экране — раньше тоже
+    глотался, и экран просто не менялся под пальцем без единого следа в логе.
+    Теперь такой отказ логируется, а человеку экран уходит без разметки: лучше
+    голый текст, чем молчание.
+    """
     text, keys = screen
-    if callback.message is not None:
+    msg = callback.message
+    if msg is not None:
         try:
-            await callback.message.edit_text(text, reply_markup=keys)
-        except Exception:  # noqa: BLE001 — «ничего не изменилось» это не ошибка
-            pass
+            await msg.edit_text(text, reply_markup=keys)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc):
+                log.warning("ui: screen edit rejected (%s), retrying as plain text", exc)
+                plain = re.sub(r"<[^>]+>", "", text)
+                with contextlib.suppress(TelegramBadRequest):
+                    await msg.edit_text(plain, reply_markup=keys, parse_mode=None)
+        except Exception as exc:  # noqa: BLE001 — сообщение могло исчезнуть
+            log.warning("ui: screen edit failed: %s", exc)
     await callback.answer(notice)
 
 
 @router.callback_query(F.data == "ui:dismiss")
 async def on_dismiss(callback: CallbackQuery) -> None:
     if callback.message is not None:
-        try:
+        with contextlib.suppress(Exception):
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:  # noqa: BLE001
-            pass
     await callback.answer("отменено")
 
 
+@router.callback_query(F.data == "ui:session")
 @router.callback_query(F.data == "ui:status")
-async def on_status(callback: CallbackQuery, conversation: FromDishka[ConversationService],
-                    health: FromDishka[HealthService], stt: FromDishka[SpeechToText],
-                    settings: FromDishka[Settings]) -> None:
-    await _render(callback, await screens.status(conversation, health, stt, settings))
+async def on_session(callback: CallbackQuery, conversation: FromDishka[ConversationService],
+                     health: FromDishka[HealthService], stt: FromDishka[SpeechToText],
+                     settings: FromDishka[Settings]) -> None:
+    # ui:status остался как псевдоним: на него могут ссылаться кнопки в старых
+    # сообщениях чата, а экрана «Состояние» больше нет — он слит с «Сессией».
+    await _render(callback, await screens.session(conversation, health, stt, settings))
 
 
 @router.callback_query(F.data == "ui:diag")
@@ -77,12 +98,6 @@ async def on_versions(callback: CallbackQuery,
     await _render(callback, await screens.versions(selfupdate))
 
 
-@router.callback_query(F.data == "ui:todo")
-async def on_todo(callback: CallbackQuery, proactive: FromDishka[ProactiveService],
-                  settings: FromDishka[Settings]) -> None:
-    await _render(callback, await screens.todo(proactive, callback.message.chat.id, settings))
-
-
 @router.callback_query(F.data.startswith("ui:logs:"))
 async def on_logs(callback: CallbackQuery, logs: FromDishka[LogService]) -> None:
     limit = int((callback.data or "ui:logs:30").rsplit(":", 1)[-1])
@@ -91,14 +106,7 @@ async def on_logs(callback: CallbackQuery, logs: FromDishka[LogService]) -> None
 
 @router.callback_query(F.data == "ui:errors")
 async def on_errors(callback: CallbackQuery, logs: FromDishka[LogService]) -> None:
-    lines = logs.problems(30)
-    text = "\n".join([ui.title("Тревожное в логе"), f"<i>последние {len(lines)}</i>", "",
-                      ui.mono_block("\n".join(lines) if lines else "чисто")])
-    keys = ui.keyboard([ui.button("Обновить", "ui:errors", ui.PRIMARY),
-                        ui.button("Весь лог", "ui:logs:30")],
-                       [ui.button("Состояние", "ui:status"),
-                        ui.button("Диагностика", "ui:diag")])
-    await _render(callback, (text, keys))
+    await _render(callback, await screens.errors(logs))
 
 
 @router.callback_query(F.data == "ui:logfile")
@@ -120,6 +128,17 @@ async def on_stop(callback: CallbackQuery,
         await callback.answer("ход не идёт")
         return
     await callback.answer("прерываю…")
+    if not await conversation.interrupt():
+        await conversation.restart()
+
+
+@router.stopped_message_generation()
+async def on_generation_stopped(event: MessageGenerationStopped,
+                                conversation: FromDishka[ConversationService]) -> None:
+    """Кнопка «Стоп» на драфте ответа — то же мягкое прерывание, что ui:stop.
+    Недописанное уйдёт финалом с пометкой «ход прерван»."""
+    if not conversation.busy:
+        return
     if not await conversation.interrupt():
         await conversation.restart()
 
@@ -173,23 +192,6 @@ async def on_rollback(callback: CallbackQuery,
                   "перезапускаюсь" if result.ok else "не вышло")
 
 
-@router.callback_query(F.data == "ui:goals")
-async def on_goals(callback: CallbackQuery, goals: FromDishka[GoalService]) -> None:
-    await _render(callback, await screens.goals(goals, callback.message.chat.id))
-
-
-@router.callback_query(F.data.startswith("goal:"))
-async def on_goal_action(callback: CallbackQuery, goals: FromDishka[GoalService]) -> None:
-    from ...domain.enums import GoalStatus
-
-    _, action, raw_id = (callback.data or "").split(":")
-    status = {"pause": GoalStatus.PAUSED, "resume": GoalStatus.ACTIVE,
-              "stop": GoalStatus.STOPPED}[action]
-    await goals.set_status(int(raw_id), status)
-    await _render(callback, await screens.goals(goals, callback.message.chat.id),
-                  {"pause": "на паузе", "resume": "в работе", "stop": "снята"}[action])
-
-
 # --------------------------------------------------------------------------- #
 #  Корневое меню и разделы
 # --------------------------------------------------------------------------- #
@@ -209,18 +211,6 @@ async def _to_session(callback: CallbackQuery, conversation: ConversationService
     ))
 
 
-@router.callback_query(F.data == "ui:menu")
-async def on_menu(callback: CallbackQuery, conversation: FromDishka[ConversationService],
-                  health: FromDishka[HealthService]) -> None:
-    await _render(callback, await screens.menu(conversation, health))
-
-
-@router.callback_query(F.data == "ui:session")
-async def on_session(callback: CallbackQuery, conversation: FromDishka[ConversationService],
-                     settings: FromDishka[Settings]) -> None:
-    await _render(callback, await screens.session(conversation, settings))
-
-
 @router.callback_query(F.data == "ui:models")
 async def on_models(callback: CallbackQuery,
                     conversation: FromDishka[ConversationService]) -> None:
@@ -230,11 +220,15 @@ async def on_models(callback: CallbackQuery,
 @router.callback_query(F.data.startswith("ui:model:"))
 async def on_model_pick(callback: CallbackQuery,
                         conversation: FromDishka[ConversationService],
+                        health: FromDishka[HealthService], stt: FromDishka[SpeechToText],
                         settings: FromDishka[Settings]) -> None:
     name = (callback.data or "").split(":", 2)[-1]
+    # Две вещи, обе нужны: change_model — чтобы следующий запуск процесса взял
+    # эту модель; /model в сессию — чтобы живой процесс переключился сейчас.
     await conversation.change_model(name)
     await _to_session(callback, conversation, f"/model {name}")
-    await _render(callback, await screens.session(conversation, settings), "модель сменил")
+    await _render(callback, await screens.session(conversation, health, stt, settings),
+                  "модель сменил")
 
 
 @router.callback_query(F.data == "ui:ctx")
@@ -263,9 +257,11 @@ async def on_restart_ask(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "ui:restart")
 async def on_restart(callback: CallbackQuery, conversation: FromDishka[ConversationService],
+                     health: FromDishka[HealthService], stt: FromDishka[SpeechToText],
                      settings: FromDishka[Settings]) -> None:
     await conversation.restart()
-    await _render(callback, await screens.session(conversation, settings), "перезапустил")
+    await _render(callback, await screens.session(conversation, health, stt, settings),
+                  "перезапустил")
 
 
 @router.callback_query(F.data == "ui:new_ask")
@@ -280,9 +276,11 @@ async def on_new_ask(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "ui:new")
 async def on_new(callback: CallbackQuery, conversation: FromDishka[ConversationService],
+                 health: FromDishka[HealthService], stt: FromDishka[SpeechToText],
                  settings: FromDishka[Settings]) -> None:
     await conversation.restart(fresh=True)
-    await _render(callback, await screens.session(conversation, settings), "сессия чистая")
+    await _render(callback, await screens.session(conversation, health, stt, settings),
+                  "сессия чистая")
 
 
 @router.callback_query(F.data == "ui:code")
@@ -337,6 +335,48 @@ async def on_terms(callback: CallbackQuery, terms: FromDishka[TermsService]) -> 
     await _render(callback, await screens.terms_screen(terms))
 
 
+# ---- дневник эмоций -------------------------------------------------------- #
+# Кнопки «diary:{entry_id}:{score}» не живут на экране (их шлёт сам сервис
+# пингом), поэтому инвариант «у кнопки есть обработчик» их не видит — обработчик
+# держим здесь руками. Причину человек даёт ОТВЕТОМ (reply) на это сообщение —
+# так обычная реплика ассистенту больше не утекает в дневник; ловят reply сами
+# input_router (текст) и files_router (голос) по сохранённому prompt_message_id.
+@router.callback_query(F.data.startswith("diary:"))
+async def on_diary(callback: CallbackQuery, diary: FromDishka[DiaryRepository]) -> None:
+    parts = (callback.data or "").split(":")
+    try:
+        entry_id, score = int(parts[1]), int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer("не понял")
+        return
+    updated = await diary.answer(entry_id, score)
+    if updated is None:
+        # Уже отвечено (двойной тап или старое сообщение) — просто снять кнопки.
+        if callback.message is not None:
+            with contextlib.suppress(Exception):
+                await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.answer("уже записал")
+        return
+    lines = [ui.title("Дневник эмоций"), f"Записал: <b>{score}</b>/10."]
+    # Если к пингу прикладывался урок EQ — повторяем его вопрос рядом с reply:
+    # исходный текст с вопросом затирается этим подтверждением (правка того же
+    # сообщения), а отвечать удобнее, когда вопрос перед глазами.
+    lesson = emotion_coach.lesson_by_key(updated.coach_topic)
+    if lesson is not None:
+        lines.append(emotion_coach.EmotionCoach.render_question(lesson))
+        lines.append("<i>Ответь (reply) на это сообщение — голосом или текстом. "
+                     "Не хочешь — просто пропусти.</i>")
+    else:
+        lines.append("<i>Причину? Ответь (reply) на это сообщение — голосом или "
+                     "текстом. Не хочешь — просто пропусти.</i>")
+    text = "\n".join(lines)
+    # Убираем кнопки (reply_markup=None), чтобы по оценке не тыкали повторно.
+    await _render(callback, (text, None), "записал")
+    # Запоминаем id этого сообщения: причину примем только как reply именно на него.
+    if callback.message is not None:
+        await diary.set_prompt_message(entry_id, callback.message.message_id)
+
+
 # ---- запрос текста --------------------------------------------------------- #
 # Кнопка не умеет собрать произвольный текст, поэтому она запоминает, чего мы
 # ждём, и просит ответить. Следующая реплика уйдёт в input_router, а не в сессию.
@@ -344,9 +384,8 @@ ASK_PROMPTS = {
     "recall": ("Что вспомнить?", "своими словами: о чём был разговор"),
     "note": ("Что записать в заметки?", "вывод, грабли, решение"),
     "term": ("Чему научить словарь?", "pgvector = пеговектор, пего вектор"),
-    "goal": ("Какая цель?", "что сделать | когда считать законченным"),
     "remind": ("О чём напомнить?", "завтра в 10 позвонить бате"),
-    "cd": ("Новая рабочая директория?", "/root/tgassistant"),
+    "cd": ("Новая рабочая директория?", str(Path(__file__).resolve().parents[4])),
 }
 
 

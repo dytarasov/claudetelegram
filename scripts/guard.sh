@@ -25,6 +25,7 @@ LOG="$RUN/guard.log"
 
 MODE=deploy; PREV=""; NEW=""; DELAY=8; SOAK=120; HEALTH=90
 UNIT="claude-tg"; STABLE_TAG="stable"; MANUAL_STABLE=0
+SCOPE=""; [ "$(id -u)" -eq 0 ] || SCOPE="--user"   # без root бот живёт в systemctl --user
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -107,7 +108,7 @@ PY
 bring_up() {
   local ts started waited=0
   ts=$(date +%s); started=$ts
-  systemctl restart "$UNIT" >/dev/null 2>&1
+  systemctl $SCOPE restart "$UNIT" >/dev/null 2>&1
   while [ "$waited" -lt "$HEALTH" ]; do
     sleep 3; waited=$((waited + 3))
     if healthy "$ts"; then
@@ -202,4 +203,4 @@ fi
 mark failed "$REASON; откат не помог"
 notify "🆘 <b>Бот не поднимается ни на новой версии, ни на старой.</b>
 Нужен SSH: <code>journalctl -u $UNIT -n 50</code>
-Вернуть руками: <code>cd $ROOT && git reset --hard $STABLE_TAG && systemctl restart $UNIT</code>"
+Вернуть руками: <code>cd $ROOT && git reset --hard $STABLE_TAG && systemctl $SCOPE restart $UNIT</code>"

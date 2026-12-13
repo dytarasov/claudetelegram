@@ -12,6 +12,7 @@ TG_LIMIT = 3900  # с запасом от жёстких 4096
 
 _FENCE_OPEN = re.compile(r"^\s*(`{3,})(.*)$")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_SEP = re.compile(r"^\s*\|(\s*:?-+:?\s*\|)+\s*$")
 
 
 def esc(text: str) -> str:
@@ -178,3 +179,62 @@ def tail(text: str, limit: int) -> str:
     cut = text[-limit:]
     nl = cut.find("\n")
     return "…\n" + (cut[nl + 1 :] if 0 <= nl < 200 else cut)
+
+
+_DOLLAR_AMOUNT = re.compile(r"(?<!\\)\$(?=\d)")
+
+
+def to_rich_markdown(md: str) -> str:
+    """Ответ модели → markdown для rich-сообщения.
+
+    Rich-markdown понимает почти всё как есть (таблицы, списки, код,
+    <details>), но $…$ считает формулой: «$5 и $10» превратился бы в формулу
+    «5 и ». Доллар перед цифрой — почти всегда сумма, поэтому его экранируем;
+    настоящие формулы ($E=mc^2$, $\\alpha$) начинаются не с цифры и не страдают.
+    """
+    return _fill_empty_cells(_DOLLAR_AMOUNT.sub(r"\\$", md))
+
+
+_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+_EMPTY_CELL = "—"
+
+
+def _fill_empty_cells(md: str) -> str:
+    """Пустые ячейки таблиц → «—».
+
+    Сервер разбирает «| |» верно, но отдаёт ячейку вовсе без text, и
+    iOS-клиент на ней спотыкается: все строки ниже рисуются пустыми
+    (21.11, маршрут по Интанону). Строку-разделитель |---| не трогаем,
+    код внутри ``` — тоже.
+    """
+    out: list[str] = []
+    fence: str | None = None
+    for line in md.split("\n"):
+        m = _FENCE_OPEN.match(line)
+        if m and (fence is None or m.group(1).startswith(fence)):
+            fence = None if fence else m.group(1)
+        elif fence is None and _TABLE_ROW.match(line) and not _TABLE_SEP.match(line):
+            parts = _CELL_SPLIT.split(line)
+            inner = [c if c.strip() else f" {_EMPTY_CELL} " for c in parts[1:-1]]
+            line = "|".join([parts[0], *inner, parts[-1]])
+        out.append(line)
+    return "\n".join(out)
+
+
+
+def hold_open_table(md: str) -> str:
+    """Черновик без недописанной таблицы.
+
+    Пока модель печатает таблицу, драфт ловит её на полуслове — строку с
+    половиной ячеек. iOS-клиент запоминает эту раскладку и в финальном
+    сообщении рисует строки ниже пустыми (21.11, дважды подряд — при верном
+    разборе на сервере). Поэтому таблица в драфт попадает только целиком:
+    когда за ней уже пошёл обычный текст. До того — обрезаем с её начала.
+    """
+    lines = md.rstrip("\n").split("\n")
+    if not lines or not lines[-1].lstrip().startswith("|"):
+        return md
+    start = len(lines)
+    while start > 0 and lines[start - 1].lstrip().startswith("|"):
+        start -= 1
+    return "\n".join(lines[:start]).rstrip() + "\n\n…"

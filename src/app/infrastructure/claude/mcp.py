@@ -44,6 +44,14 @@ def write_mcp_config(run_dir: Path, python: Path, src_dir: Path) -> Path | None:
             }
         }
     }
+    # Аккаунт Telegram — отдельным сервером: свои отказы (сеть, MTProto) не
+    # должны уносить с собой память. Подключается, только если файл на месте:
+    # после отката на версию без юзербота его просто не будет.
+    userbot = src_dir / "app" / "userbot_mcp.py"
+    if userbot.exists():
+        config["mcpServers"]["tg"] = {"command": str(python), "args": [str(userbot)],
+                                      "env": {}}
+
     path = run_dir / "mcp.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")

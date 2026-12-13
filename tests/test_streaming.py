@@ -51,6 +51,25 @@ class FakeSender:
         self.edits: list[str] = []
         self.last_markup = None
         self.edit_flood = False   # эмуляция флуд-контроля на правке
+        # Rich-финал: по умолчанию «не прошёл» (None) — тогда финал уходит
+        # прежним HTML-путём, и старые тесты проверяют именно его.
+        self.rich: list[str] = []
+        self.answer_drafts: list[tuple[int, str]] = []
+        self.rich_ok = False
+
+    async def draft_answer(self, chat_id, draft_id, markdown) -> bool:
+        if self.bot.draft_should_fail:
+            return False
+        self.answer_drafts.append((draft_id, markdown))
+        return True
+
+    async def send_rich(self, chat_id, markdown):
+        self.rich.append(markdown)
+        if not self.rich_ok:
+            return None
+        class _M:
+            message_id = 43
+        return _M()
 
     async def draft(self, chat_id, draft_id, html) -> bool:
         try:
@@ -87,6 +106,9 @@ class FakeSender:
 
 
 def _view(sender, **skw) -> TurnView:
+    # Эти тесты проверяют живой ход (стрим, драфты, кнопка отмены), поэтому
+    # включаем его явно: по умолчанию он выключен (turn_show_activity=False).
+    skw.setdefault("turn_show_activity", True)
     return TurnView(chat_id=1, sender=sender, settings=_settings(**skw),
                     context_usage=lambda: (0, 200000), reply_to=None)
 

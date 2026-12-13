@@ -51,7 +51,7 @@ class PgChunkRepository(BaseRepository):
         NOT EXISTS, а не LEFT JOIN: планировщику проще, а главное — понятнее
         читается намерение «у которых нет ни одного куска».
         """
-        table = {"turn": "turns", "note": "notes"}[source_kind]
+        table = {"turn": "turns", "note": "notes", "doc": "documents"}[source_kind]
         async with self._db.connection() as conn:
             rows = await conn.fetch(
                 f"""SELECT t.id FROM {table} t
@@ -78,7 +78,8 @@ class PgChunkRepository(BaseRepository):
                 chunk_id, vector_literal(vector), model)
 
     # ---- поиск --------------------------------------------------------------- #
-    async def search_text(self, query: str, limit: int = 20) -> list[tuple[Chunk, float]]:
+    async def search_text(self, query: str, limit: int = 20,
+                          source_kind: str | None = None) -> list[tuple[Chunk, float]]:
         """Полнотекст по OR-форме запроса: полнота важнее точности, дальше фузия."""
         if not query.strip():
             return []
@@ -89,21 +90,23 @@ class PgChunkRepository(BaseRepository):
                            ts_rank(search, websearch_to_tsquery('russian', $1)) AS rank
                       FROM chunks
                      WHERE search @@ websearch_to_tsquery('russian', $1)
+                       AND ($3::text IS NULL OR source_kind = $3)
                      ORDER BY rank DESC, created_at DESC
                      LIMIT $2""",
-                loose, limit)
+                loose, limit, source_kind)
         return [(self._row(r), float(r["rank"])) for r in rows]
 
-    async def search_semantic(self, vector: list[float], model: str,
-                              limit: int = 20) -> list[tuple[Chunk, float]]:
+    async def search_semantic(self, vector: list[float], model: str, limit: int = 20,
+                              source_kind: str | None = None) -> list[tuple[Chunk, float]]:
         async with self._db.connection() as conn:
             rows = await conn.fetch(
                 f"""SELECT {_COLUMNS}, 1 - (embedding <=> $1::vector) AS score
                       FROM chunks
                      WHERE embedding IS NOT NULL AND embedding_model = $2
+                       AND ($4::text IS NULL OR source_kind = $4)
                      ORDER BY embedding <=> $1::vector
                      LIMIT $3""",
-                vector_literal(vector), model, limit)
+                vector_literal(vector), model, limit, source_kind)
         return [(self._row(r), float(r["score"])) for r in rows]
 
     async def stats(self, model: str) -> dict[str, int]:

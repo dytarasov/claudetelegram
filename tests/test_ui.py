@@ -69,8 +69,18 @@ def test_state_is_a_word_not_a_circle():
 
 @pytest.mark.parametrize("path", sorted(
     p for p in SRC.rglob("*.py")
-    if p.parent.name in ("routers", "middlewares", "telegram", "services", "presentation")
+    if p.parent.name in ("routers", "middlewares", "telegram", "services", "presentation", "sassy", "agent")
 ))
 def test_no_emoji_in_user_facing_code(path):
     found = EMOJI.findall(path.read_text(encoding="utf-8"))
     assert not found, f"{path.name}: вернулись картинки {found[:5]}"
+
+
+def test_mono_block_keeps_tail_within_budget():
+    """Лог на сотни строк не должен ронять экран MESSAGE_TOO_LONG: остаётся хвост."""
+    from app.infrastructure.telegram.ui import mono_block
+    text = "\n".join(f"line {i:04d}" for i in range(2000))
+    html = mono_block(text, budget=500)
+    assert len(html) < 600
+    assert "line 1999" in html and "line 0000" not in html
+    assert "обрезано" in html

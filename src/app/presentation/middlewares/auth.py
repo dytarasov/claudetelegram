@@ -24,6 +24,14 @@ class AuthMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: TelegramObject, data: dict):
         user = data.get("event_from_user")
         if user is None:
+            # «Стоп» на драфте ответа приходит без пользователя — только с
+            # чатом. Пропускаем ровно его и только из лички хозяина (у лички
+            # id чата совпадает с id человека).
+            chat = data.get("event_chat")
+            if (getattr(event, "stopped_message_generation", None) is not None
+                    and chat is not None and chat.type == "private"
+                    and chat.id in self._allowed):
+                return await handler(event, data)
             return None
         if user.id not in self._allowed:
             events.access_denied(user.id, user.username)

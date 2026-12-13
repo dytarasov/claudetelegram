@@ -38,6 +38,7 @@ class FakeGit:
             return self.order[int(ref)]
         return ref if ref in self.commits else self.order[0]
     def dirty(self): return list(self.dirty_files)
+    def changed_since(self, ref): return ["src/app/main.py"]
     def commit(self, message, paths):
         sha = "d" * 40
         self.commits[sha] = message
@@ -139,12 +140,23 @@ async def test_deploy_commits_writes_marker_and_spawns_guard(service, monkeypatc
     assert argv[argv.index("--soak") + 1] == "30"
 
 
-async def test_deploy_says_nothing_to_do_on_clean_tree(service, monkeypatch):
+async def test_deploy_says_nothing_to_do_when_head_is_deployed(service, monkeypatch):
     svc, git, _systemd, _repo, _s = service
     git.dirty_files = []
+    git.tags["stable"] = git.head()
     monkeypatch.setattr(svc, "preflight", lambda: _report([]))
     result = await svc.deploy(DeployCommand(note="пусто"))
-    assert not result.ok and "чистое" in result.message
+    assert not result.ok and "уже выкачено" in result.message
+
+
+async def test_deploy_ships_commits_made_by_hand(service, monkeypatch):
+    """Чистое дерево, но HEAD впереди выкаченного: выкатываем, не отказываем."""
+    svc, git, systemd, _repo, _s = service
+    git.dirty_files = []                       # stable = "b", HEAD = "c"
+    monkeypatch.setattr(svc, "preflight", lambda: _report([]))
+    result = await svc.deploy(DeployCommand(note="ручные коммиты"))
+    assert result.ok and result.prev_sha == "b" * 40 and result.new_sha == "c" * 40
+    assert git.committed == [] and systemd.spawned
 
 
 async def test_rollback_targets_stable_by_default(service):

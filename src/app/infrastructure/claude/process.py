@@ -35,6 +35,22 @@ STREAM_LIMIT = 64 * 1024 * 1024
 EventCb = Callable[[dict], Awaitable[None]]
 
 
+def base_model(name: str) -> str:
+    """Id модели без суффикса окна контекста.
+
+    CLI принимает запись вида «claude-fable-5-1[1m]»: скобка — это явное
+    указание размера окна для модели, которой ещё нет в его таблице. Суффикс
+    живёт только в аргументе запуска, а обратно в событиях id может прийти как
+    с ним, так и без, поэтому сравнивать id в лоб нельзя.
+    """
+    return name.split("[", 1)[0].strip()
+
+
+def same_model(a: str, b: str) -> bool:
+    """Одна ли это модель. Сравнение без учёта суффикса окна."""
+    return base_model(a) == base_model(b)
+
+
 class ClaudeProcess:
     def __init__(
         self,
@@ -44,6 +60,7 @@ class ClaudeProcess:
         permission_mode: str,
         session_id: str | None = None,
         mcp_config: Path | None = None,
+        extra_args: list[str] | None = None,
     ) -> None:
         self.claude_bin = claude_bin
         self.cwd = Path(cwd)
@@ -53,6 +70,8 @@ class ClaudeProcess:
         # Конфиг MCP-серверов: через него подключается память. Необязателен —
         # без него сессия просто живёт без инструментов памяти.
         self.mcp_config = mcp_config
+        # Дополнительные флаги (быстрая полоса: --fork-session, запреты инструментов).
+        self.extra_args = list(extra_args or [])
 
         self.proc: asyncio.subprocess.Process | None = None
         self.init_info: dict[str, Any] = {}
@@ -101,7 +120,14 @@ class ClaudeProcess:
                 log.warning("сессия %s не найдена на диске — начинаю новую", self.session_id)
             self.session_id = str(uuid.uuid4())
             args += ["--session-id", self.session_id]
-        return args
+        return args + self.extra_args
+
+    def fork(self, extra_args: list[str], model: str | None = None) -> "ClaudeProcess":
+        """Отдельный процесс-копия текущей сессии (--resume + флаги вызывающего,
+        например --fork-session): весь контекст есть, а основную он не трогает."""
+        return ClaudeProcess(self.claude_bin, self.cwd, model or self.model,
+                             self.permission_mode, session_id=self.session_id,
+                             mcp_config=self.mcp_config, extra_args=extra_args)
 
     def _transcript(self) -> Path:
         """Файл разговора: ~/.claude/projects/<путь-через-дефисы>/<id>.jsonl.
@@ -145,7 +171,16 @@ class ClaudeProcess:
         self.cwd = Path(path)
 
     def set_model(self, name: str) -> None:
+        """Запомнить модель для следующего запуска и для показа.
+
+        init_info["model"] заполняется один раз при старте процесса и живая
+        смена через /model его не трогает — из-за этого экран сессии и подсветка
+        «сейчас» в выборе модели показывали старую. Поэтому правим и снимок:
+        после перезапуска его всё равно перепишет настоящий init.
+        """
         self.model = name
+        if self.init_info:
+            self.init_info["model"] = name
 
     async def stop(self) -> None:
         proc, self.proc = self.proc, None
@@ -363,13 +398,22 @@ class ClaudeProcess:
         )
         model_usage = result.get("modelUsage") or {}
         window = 0
-        main_model = self.init_info.get("model")
-        if main_model and main_model in model_usage:
-            window = model_usage[main_model].get("contextWindow") or 0
+        # Ищем окно именно главной модели. Сравниваем через same_model: в
+        # аргументе запуска id может нести суффикс «[1m]», а в modelUsage
+        # приезжать без него (и наоборот) — прямое сравнение промахивалось.
+        main_model = self.init_info.get("model") or self.model
+        if main_model:
+            for name, entry in model_usage.items():
+                if same_model(name, main_model):
+                    window = entry.get("contextWindow") or 0
+                    break
+        # Запасной путь — когда главной модели в modelUsage нет вовсе. Берём
+        # минимальное окно, а не максимальное: в modelUsage попадают и модели
+        # субагентов, и если у главной окно меньше, завышенная оценка соврёт
+        # в опасную сторону — покажет запас там, где его уже нет.
         if not window and model_usage:
-            window = max(
-                (m.get("contextWindow") or 0) for m in model_usage.values()
-            )
+            windows = [m.get("contextWindow") or 0 for m in model_usage.values()]
+            window = min((w for w in windows if w), default=0)
         return used, window
 
     def status(self) -> dict[str, Any]:

@@ -108,8 +108,16 @@ async def test_slash_commands_reach_claude_untouched():
     приписать перед ними что угодно — и /compact переставал сворачивать
     контекст, молча превращаясь в обычную реплику.
     """
-    for command in ("/compact", "/context", "/model opus", "  /compact сохрани план"):
+    for command in ("/context", "/model opus", "  /compact сохрани план"):
         assert await _prompt(command, TurnSource.TEXT) == command
+
+
+async def test_bare_compact_asks_to_keep_timestamps():
+    """Свёртка без просьбы выбрасывает время реплик — после неё «только что»
+    превращалось во «вчера». Голый /compact получает указание сохранить время."""
+    from app.services.conversation import COMPACT_HINT
+    out = await _prompt("/compact", TurnSource.TEXT)
+    assert out.startswith("/compact ") and out.endswith(COMPACT_HINT)
 
 
 async def test_agent_turns_carry_no_extra_header():

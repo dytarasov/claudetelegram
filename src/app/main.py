@@ -19,7 +19,6 @@ import contextlib
 import logging
 
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand
 from dishka.integrations.aiogram import setup_dishka
 
 
@@ -30,50 +29,31 @@ from .infrastructure.telegram.formatting import esc
 from .infrastructure.logs.setup import setup_logging
 from .infrastructure.telegram.sender import MessageSender
 from .presentation.middlewares.auth import AuthMiddleware
+from .presentation.middlewares.widget_query import WidgetQueries, WidgetQueryMiddleware
 from .presentation.routers import build_root_router
 from .services import events
 from .services.conversation import ConversationService
 from .services.health import HealthService
-from .services.goals import GoalService
+from .services.emotion_diary import EmotionDiary
+from .services.dashboard import DashboardService
+from .services.nhl_digest import NhlDigest
+from .services.fuel_watch import FuelWatch
+from .services.sassy import SassyChat
 from .services.journal import JournalService
-from .services.proactive import ProactiveService
+from .services.media_memory import MediaMemory
+from .services.doc_memory import DocumentMemory
 from .services.selfupdate import SelfUpdateService
 from .settings import Settings
 
 log = logging.getLogger("app")
 
-COMMANDS = [
-    ("menu", "всё меню кнопками"),
-    ("ctx", "расход контекста"),
-    ("compact", "свернуть контекст"),
-    ("status", "состояние сессии"),
-    ("stop", "прервать ход"),
-    ("new", "новая сессия"),
-    ("cd", "сменить директорию"),
-    ("model", "сменить модель"),
-    ("get", "прислать файл с сервера"),
-    ("restart", "перезапустить процесс"),
-    ("versions", "версии кода"),
-    ("rollback", "откатить на стабильную версию"),
-    ("stable", "закрепить версию стабильной"),
-    ("diag", "здоровье и последняя выкатка"),
-    ("recall", "поиск по прошлым разговорам"),
-    ("note", "записать заметку"),
-    ("notes", "показать заметки"),
-    ("memory", "состояние векторной памяти"),
-    ("terms", "словарь расшифровки голосовых"),
-    ("term", "научить словарь новому слову"),
-    ("goal", "поставить цель"),
-    ("goals", "цели в работе"),
-    ("remind", "напомнить о чём-то"),
-    ("todo", "что висит"),
-    ("done", "закрыть напоминание"),
-    ("logs", "последние события"),
-    ("errors", "что шло не так"),
-    ("logfile", "выгрузить лог файлом"),
-    ("stats", "сколько ходов и денег"),
-    ("help", "справка"),
-]
+# Попап «/» в Telegram. Только то, что реально быстрее набрать, чем нажать: у
+# каждого пункта есть аргумент или он нужен в момент, когда меню далеко.
+# Остальные команды продолжают работать, просто не занимают место в списке —
+# 30 пунктов в попапе никто не читает, всё это есть в /menu.
+# Попап команд — только повседневное. Техника (сессия, модель, контекст, код,
+# логи, откат) живёт в разделе «Разработка» по команде /dev и в его экране;
+# сами слэш-команды при этом продолжают работать, просто не маячат в списке.
 
 
 async def announce_update(selfupdate: SelfUpdateService, sender: MessageSender) -> None:
@@ -109,7 +89,9 @@ async def announce_update(selfupdate: SelfUpdateService, sender: MessageSender) 
     await sender.send(int(chat_id), "\n".join(lines))
 
 
-async def index_memory(journal: JournalService, every_s: int) -> None:
+async def index_memory(journal: JournalService, every_s: int,
+                       media: "MediaMemory | None" = None,
+                       docs: "DocumentMemory | None" = None) -> None:
     """Досчитывать векторы для новых записей — фоном и без спешки.
 
     Отдельной задачей, а не в цикле пульса: обращение к чужому API может
@@ -117,10 +99,20 @@ async def index_memory(journal: JournalService, every_s: int) -> None:
     решит, что бот умер, и откатит живую версию.
     """
     while True:
+        if docs is not None:
+            try:
+                await docs.scan()
+            except Exception:  # noqa: BLE001
+                log.warning("индексация документов не удалась", exc_info=True)
         try:
             await journal.index_pending()
         except Exception:  # noqa: BLE001 — фоновая работа не роняет бота
             log.warning("индексация памяти не удалась", exc_info=True)
+        if media is not None and media.available:
+            try:
+                await media.index_pending()
+            except Exception:  # noqa: BLE001
+                log.warning("индексация картинок не удалась", exc_info=True)
         await asyncio.sleep(every_s)
 
 
@@ -147,17 +139,15 @@ async def run() -> None:
     selfupdate = await container.get(SelfUpdateService)
     stt = await container.get(SpeechToText)
     journal = await container.get(JournalService)
-    proactive = await container.get(ProactiveService)
-    goals = await container.get(GoalService)
-    # Замыкаем круг: цели кладут задания в ту же очередь, что и реплики
-    # человека, а разговор отчитывается перед целью о расходе каждого хода.
-    goals.bind(conversation.enqueue)
-    conversation.on_goal_turn = goals.record_turn
 
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     settings.run_dir.mkdir(parents=True, exist_ok=True)
 
     dp = Dispatcher()
+    # Колбэки виджетов (widget_query) — раньше авторизации: у такого апдейта нет
+    # пользователя в понятном aiogram 3.31 виде, авторизацию middleware делает сам.
+    widget_queries = WidgetQueries()
+    dp.update.outer_middleware(WidgetQueryMiddleware(widget_queries, settings.allowed_user_ids))
     dp.update.outer_middleware(AuthMiddleware(settings.allowed_user_ids))
     dp.include_router(build_root_router())
     setup_dishka(container=container, router=dp, auto_inject=True)
@@ -170,9 +160,6 @@ async def run() -> None:
 
     tasks = [
         asyncio.create_task(conversation.run_worker(), name="turns"),
-        # Проактивность: единственная задача, которая начинает разговор сама.
-        asyncio.create_task(proactive.run_loop(), name="reminders"),
-        asyncio.create_task(goals.run_loop(), name="goals"),
         # Пульс заодно переносит вердикт сторожа из файла в БД: сторож про
         # Postgres не знает и знать не должен.
         asyncio.create_task(
@@ -181,17 +168,57 @@ async def run() -> None:
     ]
     # Локальная модель распознавания грузится с полминуты — лучше заранее.
     tasks.append(asyncio.create_task(stt.warm_up(), name="stt-warmup"))
+    # Мониторинг АИ-100 через аккаунт Telegram. Без входа в аккаунт цикл
+    # просто ждёт: состояние видно на экране /userbot.
+    fuel_watch = await container.get(FuelWatch)
+    tasks.append(asyncio.create_task(fuel_watch.run_loop(), name="fuel-watch"))
+    # Дневник эмоций: бот сам спрашивает состояние 0–10 несколько раз в день.
+    # Цикл сам проверяет тумблер (kv emotion_diary:enabled, по умолчанию вкл) и
+    # наличие единственного адресата — без них просто ничего не шлёт.
+    diary = await container.get(EmotionDiary)
+    tasks.append(asyncio.create_task(diary.run_loop(), name="emotion-diary"))
+    # Живой дашборд-виджет: если он прислан (kv dashboard:message_id), цикл
+    # раз в dashboard_refresh_s правит его данные, не создавая сообщений.
+    dashboard = await container.get(DashboardService)
+    tasks.append(asyncio.create_task(dashboard.run_loop(), name="dashboard"))
+    # Утренняя сводка НХЛ: раз в сутки виджет, дальше — живая линия и счёт.
+    nhl = await container.get(NhlDigest)
+    widget_queries.register("n:", nhl.answer_query)
+    tasks.append(asyncio.create_task(nhl.run_loop(), name="nhl-digest"))
+    # Сторож сервера: состояние и безопасность, алерты хозяину (только наблюдает).
+    if settings.server_watch:
+        from .domain.ports import KeyValueRepository
+        from .services.server_watch import ServerWatch
+        watch = ServerWatch(sender, await container.get(KeyValueRepository),
+                            next(iter(settings.allowed_user_ids)), settings.tz,
+                            settings.root_dir / "backups")
+        tasks.append(asyncio.create_task(watch.run_loop(), name="server-watch"))
+    # Автоответ в личке аккаунта — всем или только знакомым, см. настройки.
+    # Вся подсистема Сасси — подключаемая: при sassy_enabled=False цикл не
+    # запускается вовсе (ни ответов, ни рефлексии, ни жизни, ни групп), и
+    # SassyChat даже не строится. Остальной бот от этого не зависит.
+    if settings.sassy_enabled:
+        sassy_chat = await container.get(SassyChat)
+        tasks.append(asyncio.create_task(sassy_chat.run_loop(), name="sassy-chat"))
     if journal.semantic_available:
         tasks.append(asyncio.create_task(
-            index_memory(journal, settings.embeddings_index_interval_s), name="memory-index",
+            index_memory(journal, settings.embeddings_index_interval_s,
+                         await container.get(MediaMemory),
+                         await container.get(DocumentMemory)), name="memory-index",
         ))
         log.info("семантическая память включена")
 
-    await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS])
+    # Интерфейс — чистый диалог: попап команд пустой (слэш-команд больше нет).
+    await bot.set_my_commands([])
     await announce_update(selfupdate, sender)
+    # Рестарт мог оборвать ход (чаще всего — выкатка, которую этот ход и
+    # запустил): ответ человеку тогда не ушёл. Продолжаем его.
+    await conversation.resume_interrupted()
 
     try:
-        await dp.start_polling(bot, handle_signals=True)
+        # widget_query aiogram 3.31 сам не запрашивает — добавляем к списку явно.
+        await dp.start_polling(bot, handle_signals=True,
+                               allowed_updates=[*dp.resolve_used_update_types(), "widget_query"])
     finally:
         events.stopping()
         for task in tasks:

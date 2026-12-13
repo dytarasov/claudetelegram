@@ -69,7 +69,8 @@ class JournalService:
         ranked: dict[int, float] = {}      # id хода -> суммарный ранг
         best_chunk: dict[int, tuple] = {}  # id хода -> лучший совпавший кусок
 
-        for found in (await self._chunks.search_text(query, depth),
+        # Только реплики: иначе куски одного большого документа займут всю глубину.
+        for found in (await self._chunks.search_text(query, depth, source_kind="turn"),
                       await self._semantic(query, depth)):
             for place, (chunk, score) in enumerate(found):
                 if chunk.source_kind != "turn":
@@ -97,7 +98,8 @@ class JournalService:
             return []
         try:
             vector = (await self._embedder.embed([query]))[0]
-            return await self._chunks.search_semantic(vector, self._embedder.model_name(), limit)
+            return await self._chunks.search_semantic(vector, self._embedder.model_name(), limit,
+                                                      source_kind="turn")
         except Exception:  # noqa: BLE001 — поиск не должен падать из-за чужого API
             log.warning("семантический поиск не удался, остаётся полнотекстовый",
                         exc_info=True)

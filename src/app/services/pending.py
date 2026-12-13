@@ -32,10 +32,16 @@ class PendingInput:
 
     def __init__(self, ttl: float = TTL_SECONDS) -> None:
         self._ttl = ttl
-        self._waiting: dict[int, tuple[str, float]] = {}
+        self._waiting: dict[int, tuple[str, float, float]] = {}
 
-    def expect(self, chat_id: int, action: str) -> None:
-        self._waiting[chat_id] = (action, time.monotonic())
+    def expect(self, chat_id: int, action: str, ttl: float | None = None) -> None:
+        """Ждать ввод. Свой срок — для шагов, где человеку нужно время.
+
+        Пример — код входа в Telegram: пока его найдёшь в другом аккаунте,
+        пять минут проходят легко. А протухшее ожидание отправило бы код не
+        в поток входа, а в разговор — то есть мне, открытым текстом.
+        """
+        self._waiting[chat_id] = (action, time.monotonic(), ttl or self._ttl)
         log.debug("жду ввод «%s» от чата %s", action, chat_id)
 
     def take(self, chat_id: int) -> str | None:
@@ -47,8 +53,8 @@ class PendingInput:
         item = self._waiting.pop(chat_id, None)
         if item is None:
             return None
-        action, asked_at = item
-        if time.monotonic() - asked_at > self._ttl:
+        action, asked_at, ttl = item
+        if time.monotonic() - asked_at > ttl:
             log.debug("ожидание «%s» протухло", action)
             return None
         return action

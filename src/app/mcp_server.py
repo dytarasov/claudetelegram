@@ -184,6 +184,51 @@ TOOLS = [
         },
     },
     {
+        "name": "images",
+        "description": (
+            "Поиск по картинкам из памяти: присланные фото и кадры видео и кружков. "
+            "Звать, когда человек ссылается на то, что показывал («помнишь фото меню», "
+            "«тот скрин с билетом», «где я был в кружке с пальмами»), или когда нужна "
+            "картинка из прошлого. Запрос — словами, лучше коротко и предметно "
+            "(«меню ресторана», «аэропорт очередь»); like — путь к файлу, найти похожие. "
+            "Возвращает путь (его можно открыть Read), время, к какому ходу относится "
+            "и фразу рядом с кадром. score ~0.1 и выше — уверенное совпадение, ниже 0.06 — "
+            "скорее мимо. Прислать найденное человеку — "
+            "`venv/bin/python src/app/cli.py send <путь> [<путь> …] --caption …`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "что на картинке, обычными словами"},
+                "like": {"type": "string", "description": "или: путь к картинке — найти похожие"},
+                "kind": {"type": "string", "enum": ["photo", "frame"],
+                         "description": "только фото или только кадры видео"},
+                "since": {"type": "string", "description": "дата ISO, не раньше"},
+                "until": {"type": "string", "description": "дата ISO, раньше"},
+                "limit": {"type": "integer", "description": "по умолчанию 8"},
+            },
+        },
+    },
+    {
+        "name": "documents",
+        "description": (
+            "Поиск по присланным документам: pdf, docx, тексты, таблицы (билеты, договоры, "
+            "резюме, выписки). Звать, когда человек ссылается на документ («тот NDA», "
+            "«билет на Пхукет», «моё резюме») или ответ лежит внутри документа. Ищет по "
+            "смыслу и по словам; возвращает путь (открыть Read), название, дату и кусок "
+            "текста, который совпал. Прислать файл человеку — "
+            "`venv/bin/python src/app/cli.py send <путь>`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "что ищем, обычными словами"},
+                "limit": {"type": "integer", "description": "по умолчанию 6"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
         "name": "stats",
         "description": "Что вообще лежит в памяти и покрыт ли векторный индекс.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -200,8 +245,11 @@ class MemoryTools:
     понятное объяснение, по которому вызов можно исправить со второй попытки.
     """
 
-    def __init__(self, memory: MemoryService, settings: Settings) -> None:
+    def __init__(self, memory: MemoryService, settings: Settings, media=None,
+                 docs=None) -> None:
         self._memory = memory
+        self._media = media
+        self._docs = docs
         self._tz = settings.tz
 
     async def call(self, name: str, args: dict) -> dict:
@@ -209,6 +257,34 @@ class MemoryTools:
         if handler is None:
             raise ValueError(f"нет такого инструмента: {name}")
         return await handler(args)
+
+    async def _documents(self, args: dict) -> dict:
+        if self._docs is None:
+            return {"error": "поиск по документам не подключён"}
+        query = (args.get("query") or "").strip()
+        if not query:
+            return {"error": "нужен query"}
+        rows = await self._docs.search(query, int(args.get("limit") or 6))
+        for r in rows:
+            r["created_at"] = r["created_at"].astimezone(self._tz).strftime("%d.%m.%Y %H:%M")
+        return {"found": rows}
+
+    async def _images(self, args: dict) -> dict:
+        if self._media is None or not self._media.available:
+            return {"error": "поиск по картинкам выключен (нет IMAGE_EMBED_URL)"}
+        query, like = (args.get("query") or "").strip(), (args.get("like") or "").strip()
+        if not query and not like:
+            return {"error": "нужен query (словами) или like (путь к картинке)"}
+        since = self._when(args["since"]) if args.get("since") else None
+        until = self._when(args["until"]) if args.get("until") else None
+        try:
+            rows = await self._media.search(query, like, int(args.get("limit") or 8),
+                                            args.get("kind"), since, until)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        for r in rows:
+            r["created_at"] = r["created_at"].astimezone(self._tz).strftime("%d.%m.%Y %H:%M")
+        return {"found": rows}
 
     async def _profile(self, args: dict) -> dict:
         return await self._memory.profile(args.get("subject") or None)
@@ -296,9 +372,24 @@ class MemoryTools:
 #  Протокол
 # --------------------------------------------------------------------------- #
 class Server:
-    def __init__(self, tools: MemoryTools) -> None:
+    """Протокол MCP поверх stdio. Общий для всех наших серверов.
+
+    Набор инструментов и имя передаются снаружи: этим же классом живёт
+    сервер аккаунта Telegram (userbot_mcp.py). Протокол один, и дублировать
+    сотню строк разбора JSON-RPC ради второго сервера значило бы чинить потом
+    одну и ту же ошибку в двух местах.
+    """
+
+    def __init__(self, tools, spec: list[dict] | None = None,
+                 info: dict | None = None) -> None:
         self._tools = tools
+        self._spec = TOOLS if spec is None else spec
+        self._info = SERVER_INFO if info is None else info
         self._protocol = FALLBACK_PROTOCOL
+
+    def _log(self, message: str) -> None:
+        """В stderr с именем сервера: логи двух серверов идут в один поток."""
+        print(f"[{self._info.get('name', 'mcp')}-mcp] {message}", file=sys.stderr, flush=True)
 
     async def handle(self, message: dict) -> dict | None:
         """Один запрос. None означает уведомление, на которое отвечать нельзя."""
@@ -310,7 +401,7 @@ class Server:
         try:
             result = await self._dispatch(method, message.get("params") or {})
         except Exception as exc:        # noqa: BLE001 — падение сервера дороже любой ошибки
-            log(f"ошибка в {method}: {exc}\n{traceback.format_exc()}")
+            self._log(f"ошибка в {method}: {exc}\n{traceback.format_exc()}")
             return {"jsonrpc": "2.0", "id": msg_id,
                     "error": {"code": -32603, "message": str(exc)}}
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
@@ -320,9 +411,9 @@ class Server:
             self._protocol = params.get("protocolVersion") or FALLBACK_PROTOCOL
             return {"protocolVersion": self._protocol,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": SERVER_INFO}
+                    "serverInfo": self._info}
         if method == "tools/list":
-            return {"tools": TOOLS}
+            return {"tools": self._spec}
         if method == "tools/call":
             return await self._call(params)
         if method == "ping":
@@ -339,36 +430,42 @@ class Server:
             # Ошибку инструмента возвращаем как результат с isError, а не как
             # ошибку протокола: так модель видит текст и может исправить вызов,
             # вместо того чтобы получить обрыв связи.
-            log(f"инструмент {name} не отработал: {exc}")
+            self._log(f"инструмент {name} не отработал: {exc}")
             return {"content": [{"type": "text", "text": f"не вышло: {exc}"}],
                     "isError": True}
+
+
+async def run_stdio(server: Server) -> None:
+    """Читать запросы построчно из stdin и отвечать в stdout, пока клиент жив."""
+    reader = asyncio.StreamReader(limit=8 * 1024 * 1024)
+    await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    while line := await reader.readline():
+        raw = line.decode("utf-8", "replace").strip()
+        if not raw:
+            continue
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            log(f"не разобрал строку: {raw[:200]}")
+            continue
+        response = await server.handle(message)
+        if response is not None:
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
 
 
 async def serve() -> None:
     settings = Settings()
     container = build_container()
     memory = await container.get(MemoryService)
-    server = Server(MemoryTools(memory, settings))
+    from app.services.doc_memory import DocumentMemory
+    from app.services.media_memory import MediaMemory
+    server = Server(MemoryTools(memory, settings, await container.get(MediaMemory),
+                                await container.get(DocumentMemory)))
     log("готов")
-
-    reader = asyncio.StreamReader(limit=8 * 1024 * 1024)
-    await asyncio.get_running_loop().connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-
     try:
-        while line := await reader.readline():
-            raw = line.decode("utf-8", "replace").strip()
-            if not raw:
-                continue
-            try:
-                message = json.loads(raw)
-            except json.JSONDecodeError:
-                log(f"не разобрал строку: {raw[:200]}")
-                continue
-            response = await server.handle(message)
-            if response is not None:
-                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+        await run_stdio(server)
     finally:
         await container.close()
         log("закончил")

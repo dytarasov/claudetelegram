@@ -55,6 +55,11 @@ class GitClient:
                 result.append((line[:2].strip(), line[3:]))
         return result
 
+    def changed_since(self, ref: str) -> list[str]:
+        """Пути, изменённые коммитами ref..HEAD."""
+        out = self._git("diff", "--name-only", f"{ref}..HEAD")
+        return [ln for ln in out.splitlines() if ln.strip()]
+
     def commit(self, message: str, paths: Sequence[str]) -> str:
         """Закоммитить перечисленные пути. Возвращает sha нового коммита.
 

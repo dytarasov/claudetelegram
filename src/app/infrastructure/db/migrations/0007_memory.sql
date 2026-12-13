@@ -22,7 +22,7 @@
 CREATE TABLE IF NOT EXISTS facts (
     id             bigserial PRIMARY KEY,
     subject        text        NOT NULL DEFAULT 'user',
-    -- о ком/чём факт: user, server, project, или имя человека («тётя Шура»).
+    -- о ком/чём факт: user, server, project, или имя человека («тётя Валя»).
     -- Позволяет достать профиль одного субъекта, не перебирая всё подряд.
     key            text,
     -- краткий ключ вроде «таймзона» или «порт postgres». Именно ключ, а не
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS facts (
     -- прежнюю, а не ложится рядом. Без ключа факт просто добавляется.
     value          text        NOT NULL,
     kind           text        NOT NULL DEFAULT 'fact',
-    -- fact       — утверждение о мире («сестре нужна доставка DHL»)
+    -- fact       — утверждение о мире («брату нужна доставка DHL»)
     -- constant   — то, что меняется крайне редко («порт 5433»)
     -- preference — вкус и привычка («не любит эмодзи»)
     -- rule       — запрет или требование («shadowtunnel не трогать»)
