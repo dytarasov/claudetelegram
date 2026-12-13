@@ -11,7 +11,7 @@ import re
 import sys
 
 DENY_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "Agent", "Task", "Workflow",
-              "mcp__tg__send", "mcp__tg__join", "mcp__memory__forget", "mcp__memory__remember"}
+              "mcp__memory__forget", "mcp__memory__remember"}
 # Чтение на сервере бывает только такое: всё, что не в этом списке у git,
 # считается записью. Остальные команды — список запретов.
 GIT_READ = r"(status|log|diff|show|blame|grep|ls-files|ls-tree|rev-parse|describe|shortlog|reflog|cat-file)"
@@ -24,7 +24,7 @@ DENY_BASH = re.compile(
     r")\b"
     r"|\bfind\b.*\s-(delete|exec|execdir|ok)\b"
     r"|\bpython[\d.]*\b.*\s-c\b|\bpython[\d.]*\s+-\s*(<|$)|<<"
-    r"|cli\.py\s+(?!(versions|status|chess|reel|places|send)\b)\S+|-m\s+app\.cli"
+    r"|cli\.py\s+(?!(versions|status|reel|places|send)\b)\S+|-m\s+app\.cli"
     r"|>\s*(?!/dev/null|&)[\w/~.$\"']",
     re.S)
 

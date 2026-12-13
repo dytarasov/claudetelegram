@@ -30,7 +30,7 @@ fi
 say "Системные пакеты"
 if command -v apt-get >/dev/null; then
   apt-get update -qq
-  apt-get install -y -qq git curl ca-certificates python3 python3-venv ffmpeg libcairo2
+  apt-get install -y -qq git curl ca-certificates python3 python3-venv ffmpeg
 else
   warn "apt-get не найден — поставь git, python3-venv, ffmpeg сам"
 fi

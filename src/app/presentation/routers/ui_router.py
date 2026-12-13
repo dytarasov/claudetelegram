@@ -22,11 +22,10 @@ from dishka.integrations.aiogram import FromDishka
 
 from ...domain.dto import RollbackCommand, TurnRequest
 from ...domain.enums import TriggerKind, TurnSource
-from ...domain.ports import DiaryRepository, SpeechToText
+from ...domain.ports import SpeechToText
 from ...infrastructure.telegram import ui
 from ...infrastructure.telegram.formatting import esc
 from ...infrastructure.telegram.sender import MessageSender
-from ...services import emotion_coach
 from ...services.conversation import ConversationService
 from ...services.journal import JournalService
 from ...services.memory import MemoryService
@@ -333,48 +332,6 @@ async def on_notes(callback: CallbackQuery, journal: FromDishka[JournalService])
 @router.callback_query(F.data == "ui:terms")
 async def on_terms(callback: CallbackQuery, terms: FromDishka[TermsService]) -> None:
     await _render(callback, await screens.terms_screen(terms))
-
-
-# ---- дневник эмоций -------------------------------------------------------- #
-# Кнопки «diary:{entry_id}:{score}» не живут на экране (их шлёт сам сервис
-# пингом), поэтому инвариант «у кнопки есть обработчик» их не видит — обработчик
-# держим здесь руками. Причину человек даёт ОТВЕТОМ (reply) на это сообщение —
-# так обычная реплика ассистенту больше не утекает в дневник; ловят reply сами
-# input_router (текст) и files_router (голос) по сохранённому prompt_message_id.
-@router.callback_query(F.data.startswith("diary:"))
-async def on_diary(callback: CallbackQuery, diary: FromDishka[DiaryRepository]) -> None:
-    parts = (callback.data or "").split(":")
-    try:
-        entry_id, score = int(parts[1]), int(parts[2])
-    except (IndexError, ValueError):
-        await callback.answer("не понял")
-        return
-    updated = await diary.answer(entry_id, score)
-    if updated is None:
-        # Уже отвечено (двойной тап или старое сообщение) — просто снять кнопки.
-        if callback.message is not None:
-            with contextlib.suppress(Exception):
-                await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.answer("уже записал")
-        return
-    lines = [ui.title("Дневник эмоций"), f"Записал: <b>{score}</b>/10."]
-    # Если к пингу прикладывался урок EQ — повторяем его вопрос рядом с reply:
-    # исходный текст с вопросом затирается этим подтверждением (правка того же
-    # сообщения), а отвечать удобнее, когда вопрос перед глазами.
-    lesson = emotion_coach.lesson_by_key(updated.coach_topic)
-    if lesson is not None:
-        lines.append(emotion_coach.EmotionCoach.render_question(lesson))
-        lines.append("<i>Ответь (reply) на это сообщение — голосом или текстом. "
-                     "Не хочешь — просто пропусти.</i>")
-    else:
-        lines.append("<i>Причину? Ответь (reply) на это сообщение — голосом или "
-                     "текстом. Не хочешь — просто пропусти.</i>")
-    text = "\n".join(lines)
-    # Убираем кнопки (reply_markup=None), чтобы по оценке не тыкали повторно.
-    await _render(callback, (text, None), "записал")
-    # Запоминаем id этого сообщения: причину примем только как reply именно на него.
-    if callback.message is not None:
-        await diary.set_prompt_message(entry_id, callback.message.message_id)
 
 
 # ---- запрос текста --------------------------------------------------------- #

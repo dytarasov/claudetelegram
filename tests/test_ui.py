@@ -69,7 +69,7 @@ def test_state_is_a_word_not_a_circle():
 
 @pytest.mark.parametrize("path", sorted(
     p for p in SRC.rglob("*.py")
-    if p.parent.name in ("routers", "middlewares", "telegram", "services", "presentation", "sassy", "agent")
+    if p.parent.name in ("routers", "middlewares", "telegram", "services", "presentation")
 ))
 def test_no_emoji_in_user_facing_code(path):
     found = EMOJI.findall(path.read_text(encoding="utf-8"))

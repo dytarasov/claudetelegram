@@ -34,11 +34,6 @@ from .presentation.routers import build_root_router
 from .services import events
 from .services.conversation import ConversationService
 from .services.health import HealthService
-from .services.emotion_diary import EmotionDiary
-from .services.dashboard import DashboardService
-from .services.nhl_digest import NhlDigest
-from .services.fuel_watch import FuelWatch
-from .services.sassy import SassyChat
 from .services.journal import JournalService
 from .services.media_memory import MediaMemory
 from .services.doc_memory import DocumentMemory
@@ -168,23 +163,6 @@ async def run() -> None:
     ]
     # Локальная модель распознавания грузится с полминуты — лучше заранее.
     tasks.append(asyncio.create_task(stt.warm_up(), name="stt-warmup"))
-    # Мониторинг АИ-100 через аккаунт Telegram. Без входа в аккаунт цикл
-    # просто ждёт: состояние видно на экране /userbot.
-    fuel_watch = await container.get(FuelWatch)
-    tasks.append(asyncio.create_task(fuel_watch.run_loop(), name="fuel-watch"))
-    # Дневник эмоций: бот сам спрашивает состояние 0–10 несколько раз в день.
-    # Цикл сам проверяет тумблер (kv emotion_diary:enabled, по умолчанию вкл) и
-    # наличие единственного адресата — без них просто ничего не шлёт.
-    diary = await container.get(EmotionDiary)
-    tasks.append(asyncio.create_task(diary.run_loop(), name="emotion-diary"))
-    # Живой дашборд-виджет: если он прислан (kv dashboard:message_id), цикл
-    # раз в dashboard_refresh_s правит его данные, не создавая сообщений.
-    dashboard = await container.get(DashboardService)
-    tasks.append(asyncio.create_task(dashboard.run_loop(), name="dashboard"))
-    # Утренняя сводка НХЛ: раз в сутки виджет, дальше — живая линия и счёт.
-    nhl = await container.get(NhlDigest)
-    widget_queries.register("n:", nhl.answer_query)
-    tasks.append(asyncio.create_task(nhl.run_loop(), name="nhl-digest"))
     # Сторож сервера: состояние и безопасность, алерты хозяину (только наблюдает).
     if settings.server_watch:
         from .domain.ports import KeyValueRepository
@@ -193,13 +171,6 @@ async def run() -> None:
                             next(iter(settings.allowed_user_ids)), settings.tz,
                             settings.root_dir / "backups")
         tasks.append(asyncio.create_task(watch.run_loop(), name="server-watch"))
-    # Автоответ в личке аккаунта — всем или только знакомым, см. настройки.
-    # Вся подсистема Сасси — подключаемая: при sassy_enabled=False цикл не
-    # запускается вовсе (ни ответов, ни рефлексии, ни жизни, ни групп), и
-    # SassyChat даже не строится. Остальной бот от этого не зависит.
-    if settings.sassy_enabled:
-        sassy_chat = await container.get(SassyChat)
-        tasks.append(asyncio.create_task(sassy_chat.run_loop(), name="sassy-chat"))
     if journal.semantic_available:
         tasks.append(asyncio.create_task(
             index_memory(journal, settings.embeddings_index_interval_s,

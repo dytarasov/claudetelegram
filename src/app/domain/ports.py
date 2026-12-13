@@ -17,9 +17,8 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .dto import LLMReply, TurnOutcome
-from .models import (Chunk, Deployment, DiaryEntry, Event, Fact,
-                     Note, Reminder, SassyDirective, SassyNote, SassyQuestion,
-                     SttTerm, Turn, UserbotAction)
+from .models import (Chunk, Deployment, Event, Fact,
+                     Note, Reminder, SttTerm, Turn)
 
 
 # --------------------------------------------------------------------------- #
@@ -94,28 +93,6 @@ class ReminderRepository(Protocol):
     async def update(self, reminder: Reminder) -> None: ...
     async def open_items(self, chat_id: int, limit: int = 50) -> list[Reminder]: ...
     async def recently_done(self, chat_id: int, limit: int = 10) -> list[Reminder]: ...
-
-
-class DiaryRepository(Protocol):
-    """Дневник эмоций — временной ряд оценок состояния 0..10."""
-
-    async def add(self, entry: DiaryEntry) -> DiaryEntry:
-        """Завести запись (обычно в момент пинга, со score = None)."""
-        ...
-    async def get(self, entry_id: int) -> DiaryEntry | None: ...
-    async def answer(self, entry_id: int, score: int) -> DiaryEntry | None:
-        """Проставить оценку. None — записи нет или она уже отвечена."""
-        ...
-    async def set_prompt_message(self, entry_id: int, message_id: int) -> None:
-        """Запомнить id сообщения-пинга — на него человек отвечает причиной."""
-        ...
-    async def set_note(self, entry_id: int, note: str) -> None: ...
-    async def awaiting_note(self, chat_id: int, prompt_message_id: int) -> DiaryEntry | None:
-        """Отвеченная запись этого пинга, у которой ещё нет причины. None — такой нет."""
-        ...
-    async def recent(self, chat_id: int, limit: int = 30) -> list[DiaryEntry]:
-        """Последние записи, от свежих к старым."""
-        ...
 
 
 class ChunkRepository(Protocol):
@@ -345,57 +322,3 @@ class StorageHealth(Protocol):
     """Живо ли хранилище. Минимальный контракт: пульсу больше ничего не нужно."""
 
     async def healthy(self) -> bool: ...
-
-
-class UserbotActionRepository(Protocol):
-    """Журнал действий от имени аккаунта.
-
-    Исполнение в два шага — claim, потом finish — ради одного свойства:
-    действие выполняется не больше одного раза. claim атомарно переводит
-    pending в running и отдаёт None, если действие уже забрали, поэтому второй
-    тап по «Отправить» не отправит сообщение второй раз. А если процесс умрёт
-    между шагами, действие останется в running и само не повторится: лучше
-    не отправить, чем отправить дважды от чужого имени.
-    """
-
-    async def add(self, action: UserbotAction) -> UserbotAction: ...
-    async def get(self, action_id: int) -> UserbotAction | None: ...
-    async def claim(self, action_id: int) -> UserbotAction | None:
-        """Забрать ожидающее действие в работу. None — его уже забрали или решили."""
-        ...
-    async def finish(self, action_id: int, status: str,
-                     result: str | None = None) -> UserbotAction | None: ...
-    async def cancel(self, action_id: int) -> UserbotAction | None:
-        """Отменить, только если ещё ждёт. None — уже исполняется или решено."""
-        ...
-    async def set_confirm_message(self, action_id: int, chat_id: int,
-                                  message_id: int) -> None: ...
-    async def recent(self, limit: int = 10) -> list[UserbotAction]: ...
-    async def pending_count(self) -> int: ...
-
-
-class SassyMemoryRepository(Protocol):
-    """Память Сасси о людях. Видимость решает не репозиторий, а сервис:
-    здесь только «всё свежее» и «про этого человека»."""
-
-    async def add(self, note: SassyNote) -> SassyNote: ...
-    async def recent(self, limit: int = 60) -> list[SassyNote]: ...
-    async def about(self, user_id: int, limit: int = 30) -> list[SassyNote]:
-        """Записи о человеке и записи, сделанные в его же чате."""
-        ...
-
-
-class SassyControlRepository(Protocol):
-    """Указания хозяина и вопросы к нему. Кто вправе писать — решает сервис."""
-
-    async def add_directive(self, directive: SassyDirective) -> SassyDirective: ...
-    async def drop_directives(self, about: str | None) -> int:
-        """Снять активные указания про этого человека (None — общие)."""
-        ...
-    async def directives(self) -> list[SassyDirective]: ...
-    async def ask(self, question: SassyQuestion) -> SassyQuestion: ...
-    async def extend(self, question_id: int, addition: str) -> SassyQuestion | None: ...
-    async def open_questions(self) -> list[SassyQuestion]: ...
-    async def answer(self, question_id: int, answer: str) -> SassyQuestion | None:
-        """Ответить на открытый вопрос. None — такого открытого нет."""
-        ...

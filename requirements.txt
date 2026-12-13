@@ -15,13 +15,6 @@ python-dotenv==1.2.3
 pydantic==2.13.5
 pydantic-settings==2.15.0
 
-# Юзербот: аккаунт Telegram через MTProto. Строковая сессия без SQLite —
-# её можно держать сразу в боте и в MCP-сервере без блокировок файла.
-telethon==1.45.0
-# Персона Сасси v2: спек в YAML, варианты формулировок — шаблоны jinja (песочница).
-jinja2==3.1.6
-pyyaml>=6.0
-
 # Внедрение зависимостей
 dishka==1.10.1
 
@@ -36,7 +29,5 @@ pytest-asyncio==1.4.0
 quickjs==1.19.4
 yt-dlp==2026.11.23
 httpx==0.28.1
-chess==2.0.0
-cairosvg==2.9.1
 matplotlib==3.11.2
 pypdf==7.3.1
